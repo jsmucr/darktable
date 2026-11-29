@@ -67,6 +67,8 @@
 #define M_PI_4f 0.78539816339744830962f
 #endif
 
+#define INVERSE_SQRT_3 0.5773502691896258f
+
 // clip channel value to be between 0 and 1
 // NaN-safe: NaN compares false and will result in 0.0
 // also does not force promotion of floats to doubles, but will use the type of its argument
@@ -141,7 +143,29 @@ static inline float mixf(const float x,
                          const float y,
                          const float a)
 {
-  return DT_FMA(y - x, a, x);
+  if(a == 0.0f) return x;
+  if(a == 1.0f) return y;
+  return fmaf(y - x, a, x);
+}
+
+/* Mitchell-Netravali cubic filter weight (B = C = 1/3) at distance t.
+   fma-pinned in the same nesting as dt_mitchell_weight() in
+   data/kernels/common.h, so CPU and OpenCL weights agree bit for bit in
+   files built with -fno-fast-math -ffp-contract=off. */
+static inline float dt_mitchell_weight(const float t)
+{
+  const float B = 1.0f / 3.0f, C = 1.0f / 3.0f;
+  const float x = fabsf(t);
+  if(x < 1.0f)
+    return (1.0f / 6.0f)
+           * fmaf((12.0f - 9.0f * B - 6.0f * C) * x * x, x,
+                  fmaf((-18.0f + 12.0f * B + 6.0f * C) * x, x, (6.0f - 2.0f * B)));
+  else if(x < 2.0f)
+    return (1.0f / 6.0f)
+           * fmaf((-B - 6.0f * C) * x * x, x,
+                  fmaf((6.0f * B + 30.0f * C) * x, x,
+                       fmaf((-12.0f * B - 48.0f * C), x, (8.0f * B + 24.0f * C))));
+  return 0.0f;
 }
 
 // Kahan summation algorithm
