@@ -28,6 +28,7 @@
 #define DT_MEGA 1048576lu
 
 #define NORM_MIN 1.52587890625e-05f // norm can't be < to 2^(-16)
+#define DT_ONE_THIRD 0x1.555556p-2f // the float nearest to 1/3, as in data/kernels/common.h
 
 // select speed vs accuracy tradeoff
 // supported values for EXP_POLY_DEGREE are 4 and 5
@@ -180,7 +181,7 @@ static inline float Kahan_sum(const float m,
    return t2;
 }
 
-static inline float _radius_hypotf(const float x, const float y)
+static inline float hypotf_refined(const float x, const float y)
 {
   /*
   This would be the CPU equivalent fro OpenCL code.
@@ -427,7 +428,6 @@ union float_int {
 /* _DARKTABLE_RELEASE allows some precision loss for performance making
    sure this matches OpenCL fast vs normal mode to keep differences small.
 */
-#ifdef _DARKTABLE_RELEASE
 
 // a faster, vectorizable version of hypotf() when we know that there
 // won't be overflow, NaNs or infinities. Looses some precision for very small inputs
@@ -436,15 +436,6 @@ static inline float dt_fast_hypotf(const float x, const float y)
 {
   return sqrtf(x * x + y * y);
 }
-
-#else
-
-static inline float dt_fast_hypotf(const float x, const float y)
-{
-  return hypotf(x, y);
-}
-
-#endif
 
 static inline float scharr_gradient(const float *p, const int w)
 {
@@ -458,7 +449,7 @@ static inline float scharr_gradient(const float *p, const int w)
                 + c162 * (p[-1] - p[1]);
   const float gy = c47 * (p[-w-1] - p[w-1]  + p[-w+1] - p[w+1])
                 + c162 * (p[-w] - p[w]);
-  return hypotf(gx, gy);
+  return sqrt(gx * gx + gy * gy);
 }
 
 // fast approximation of expf()

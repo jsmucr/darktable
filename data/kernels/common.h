@@ -52,6 +52,7 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
 
 #define DT_2PI_F 6.28318530717958647693f
 #define INVERSE_SQRT_3 0.5773502691896258f
+#define DT_ONE_THIRD 0x1.555556p-2f // the float nearest to 1/3, as in src/common/math.h
 
 #define LUT_ELEM 512 // gamut LUT number of elements:
 
@@ -97,13 +98,17 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
   {
     return cbrt(x);
   }
+  static inline float sqrt_refined(const float x)
+  {
+    return sqrt(x);
+  }
   static inline float dt_fast_hypot(const float x, const float y)
   {
     return sqrt(x * x + y * y);
   }
-  static inline float _radius_hypotf(const float x, const float y)
+  static inline float hypot_refined(const float x, const float y)
   {
-    return sqrt(x * x + y * y);
+    return hypot(x, y);
   }
 #else
   #define dtcl_sin(A) sin(A)
@@ -119,6 +124,55 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
   #define dtcl_exp(A) exp(A)
   #define dtcl_exp10(A) exp10(A)
   #define dtcl_log10(A) log10(A)
+
+/** OpenCL doesn't require full IEEE 754 conformance and defines required precision
+  of math functions mostly noting ulp. Some notes here as a reminder:
+
+  The ULP is defined as follows:
+  If _x_ is a real number that lies between two finite consecutive
+  floating-point numbers _a_ and _b_, without being equal to one of them, then
+  ulp(_x_) = |_b_ - _a_|, otherwise ulp(_x_) is the distance between the two
+  non-equal finite floating-point numbers nearest _x_.
+  Moreover, ulp(NaN) is NaN.
+
+  Addition, subtraction, multiplication, fused multiply-add and conversion
+  between integer and a single precision floating-point format are IEEE 754
+  compliant and are therefore correctly rounded.
+
+  1.0 / x and x / y       2.5 ulp
+  trigonometrics          between 4 and 6 ulp
+  cbrt                    2 ulp
+  sqrt                    3 ulp
+  exp, exp2, exp10, expm1 3 ulp
+  log, log2, log10        3 ulp
+  pow, pown, powr         16 ulp
+  log1p                   2 ulp
+  hypot                   4 ulp
+  mix                     absolute error tolerance of 1e-3
+
+  native_xxx              all are Implementation-defined
+
+  ______________________________________________________________________________
+  In dt we have refined function replacements for higher precision, they all
+  - have a precision of 1 ulp for most arguments, in some cases like nonfinites
+    or expected over/underflows some fallback to non-refined results,
+  - don't ensure correct rounding
+  - come with a performance penalty especially if the device does not provide
+    hardware fma()
+
+  There is the compiler option -cl-fp32-correctly-rounded-divide-sqrt ensuring
+  precise divisions and square roots, but
+  - not all platforms suppport it
+  - it comes with a hefty performance penalty
+  so we use our refined functions at important places and accept the remaining
+  precision of 1 ulp and the not-guaranteed rounding.
+
+  About the darktable OpenCL fast option:
+  When enabled the darktable kernels are compiled for faster runtime code.
+  Most notably, we use the native functions and the original functions are used
+  instead of the precise replacements.
+  We suggest to use the fast variant only on slow/old hardware.
+*/
 
   static inline float fp32_div(const float a, const float b)
   {
@@ -211,7 +265,17 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
                     cbrt_refined(x.z), cbrt_refined(x.w));
   }
 
-  static inline float _radius_hypotf(const float x, const float y)
+  // sqrt(x) refined by one FP32 Newton step on the fma residual
+  static inline float sqrt_refined(const float x)
+  {
+    const float y = sqrt(x);
+    if(!(y > 0.0f) || isinf(y))
+      return y;
+    const float residual = fma(-y, y, x);
+    return fma(residual, fp32_div(0.5f, y), y);
+  }
+
+  static inline float hypot_refined(const float x, const float y)
   {
     if(!isfinite(x) || !isfinite(y))  // handle exceptions as we do in CPU code
       return hypot(x, y);
@@ -237,7 +301,7 @@ constant sampler_t samplerA = CLK_NORMALIZED_COORDS_FALSE | CLK_ADDRESS_NONE    
 
   static inline float dt_fast_hypot(const float x, const float y)
   {
-    return hypot(x, y);
+    return sqrt_refined(x * x + y * y);
   }
 #endif
 
@@ -263,7 +327,7 @@ static inline float scharr_gradient(global float *in, const int k, const int w)
                 + c162 * (in[k-1]   - in[k+1]);
   const float gy = c47 * (in[k-w-1] - in[k+w-1] + in[k-w+1] - in[k+w+1])
                 + c162 * (in[k-w]   - in[k+w]);
-  return hypot(gx, gy);
+  return sqrt_refined(gx * gx + gy * gy);
 }
 
 static inline float dt_mix(const float x,
