@@ -1,0 +1,185 @@
+# Windows performance investigation
+
+Source-reading notes on why darktable can be slower on Windows than on Linux.
+Nothing here was measured: it was written on Linux, with no Windows build and
+no profiler. Each item says whether it is a fact about the code or an
+assumption about Windows runtime behavior.
+
+Findings were reviewed independently by `gpt-5.6-sol` (headless, read-only,
+agent `darktable-reviewer`). Corrections from that review are folded in.
+Line numbers are for the checkout this was written against and will drift.
+
+## Where to start
+
+1. Thumbnail disk cache write path (section 2). It has a clear bug, a double
+   open and a lock held across file I/O.
+2. Missing CPU dispatch and generic baseline on Windows binaries (section 1).
+   Probably the largest gap, but it is a packaging and toolchain decision.
+3. Short sleeps with no timer resolution control (section 3), once GLib's
+   `g_usleep` behavior on Windows is confirmed.
+
+## 1. No runtime CPU dispatch, generic baseline (code fact, effect unmeasured)
+
+- `src/common/darktable.h:155-160`: `__DT_CLONE_TARGETS__` is empty on
+  `_WIN32`. On glibc Linux it expands to `target_clones("default", "sse2",
+  ... "avx2", "avx512f", "fma4")`.
+- The Windows nightly builds with `-DBINARY_PACKAGE_BUILD=ON`
+  (`.github/workflows/nightly.yml:212`), which gives only `-mtune=generic`
+  (`cmake/march-mtune.cmake`). `-mtune` does not raise the instruction set, so
+  x86-64 builds run at the compiler baseline (SSE2).
+- 51 annotations in 12 files use the macro, among them `iop_profile.c`,
+  `colorspaces.c`, `nlmeans_core.c`, `toneequal.c`, `contrastntexture.c`,
+  `imagebuf.h` and the guided filters. Those paths do not get AVX2 or FMA on
+  Windows. Unannotated loops are baseline on every binary package.
+- The same workflow also builds CLANGARM64, where "SSE2" does not apply.
+- Unverified: that `target_clones` cannot work on MinGW because it needs
+  ifunc, which is ELF-only. If true, removing the guard is not a fix.
+- Workaround for users: build from source without `BINARY_PACKAGE_BUILD`, so
+  `-march=native` is used.
+
+## 2. Thumbnail disk cache (mostly code fact)
+
+Files: `src/common/cache.c`, `src/common/mipmap_cache.c`,
+`src/imageio/imageio_jpeg.c`, `src/win/statvfs.c`.
+
+- The cache mutex is held across file I/O. `dt_cache_get_with_caller` takes
+  `cache->lock` at `cache.c:150` and releases it only after the allocate
+  callback (`cache.c:216-239`), which opens, reads and decodes the cached JPEG
+  (`mipmap_cache.c:538-566`). `dt_cache_gc` (called under the lock,
+  `cache.c:197-204`) and `dt_cache_remove` call the cleanup callback under the
+  lock, and that callback encodes and writes a JPEG
+  (`mipmap_cache.c:614-697`). Not Windows-only, but on-access scanning makes
+  file opens slower on Windows.
+- Each thumbnail write does `g_mkdir_with_parents`, `g_file_test`,
+  `g_fopen("wb")` and `statvfs` (`mipmap_cache.c:630-694`). The Windows
+  `statvfs` allocates a UTF-16 string and calls `GetDiskFreeSpaceW`
+  (`src/win/statvfs.c:50-83`). `dt_imageio_jpeg_write` then opens the same
+  path a second time (`imageio_jpeg.c:520`), so two handles exist and two
+  close events follow.
+- `g_unlink(filename)` runs while `FILE *f` is still open
+  (`mipmap_cache.c:572-577` and `690-696`). Assumption, untested: on Windows
+  the CRT `fopen` omits `FILE_SHARE_DELETE`, so the unlink fails. If so, a
+  failed write leaves a 0-byte file, `g_file_test(EXISTS)` blocks any rewrite
+  (`mipmap_cache.c:645-650`), and the read path sees `len <= 0` and
+  regenerates the thumbnail on every access.
+- `statvfs` builds `X:\` from `path[0]` (`statvfs.c:56-66`). A UNC cache
+  directory makes it fail, and a failure aborts the write
+  (`mipmap_cache.c:653-670`). The shim's only caller is this cache write, so
+  this affects the cache directory only, not the image library.
+- `dt_mipmap_cache_copy_thumbnails` copies 11 files with GIO on duplicate
+  creation and ignores errors (`mipmap_cache.c:1706-1735`).
+
+## 3. Sleeps and timer resolution (grep fact, effect unverified)
+
+- No `timeBeginPeriod`, `SetThreadPriority` or `SetPriorityClass` anywhere in
+  `src/`.
+- `g_usleep(5)` in the cache retry loops: `cache.c:165, 274, 284`.
+- `dt_iop_nap(5000)` while waiting for an OpenCL device:
+  `opencl.c:2173-2199`. `dt_iop_nap` does `sched_yield()` then `g_usleep()`
+  (`src/develop/imageop.c:3993-4001`).
+- Not verified, because GLib's Windows `g_usleep` source could not be
+  fetched: if it is `Sleep(us / 1000)`, 5 us becomes a yield or spin and
+  5 ms can stretch toward the 15.6 ms default tick.
+
+## 4. Import cost per file (code fact)
+
+`_image_import_internal`, `src/common/image.c:2199-2480`, does per image:
+`dt_util_normalize_path`, `dt_util_test_image_file`, up to four `g_file_test`
+calls for `.wav/.WAV/.txt/.TXT` (`image.c:3680-3743`; the upper-case probes
+are redundant on case-insensitive NTFS), the duplicates search, an Exiv2 read,
+`dt_mipmap_cache_remove` over 11 mip levels (`mipmap_cache.c:1323-1329`) and a
+sidecar sync.
+
+Windows-specific parts:
+
+- `src/win/filepath.c:27-75`: one `FindFirstFileW` per pattern (two patterns
+  per image), where Linux uses one `glob()`.
+- `src/common/utility.c:824-850`: `dt_util_normalize_path` calls
+  `GetLongPathNameW` into a `MAX_PATH` buffer and returns NULL for longer
+  paths. That is also a correctness bug: such files are skipped on import.
+- `src/control/crawler.c:246-276`: per existing XMP, normalize, convert to
+  UTF-16 and `_wstati64`. When the crawler runs at startup without background
+  mode it blocks GUI start (`darktable.c:2290-2312`).
+
+## 5. XMP writes (code fact)
+
+`dt_exif_xmp_write`, `src/common/exif.cc:6950-7029`, reads an existing sidecar
+twice (`dt_read_file` for the MD5, then `Exiv2::readFile` to parse) and
+rewrites changed content in place with `g_fopen(filename, "wb")`. There is no
+temp file or rename, so a scanner or sync client can see a truncated file.
+Writes are queued: `dt_image_synch_xmp` only enqueues
+(`image_cache.c:449-461`), and `sidecar_jobs.c:99` writes in a background job,
+so this is not done under the image-cache lock.
+
+A process-wide `Lock` mutex serializes all Exiv2 access (`exif.cc:410-432`),
+including `dt_exif_read` during import (`exif.cc:3338-3360`). Cross-platform.
+
+## 6. OpenCL (code fact unless noted)
+
+- `clFlush` is declared (`src/common/dlopencl.h:90,192`) but never loaded
+  (`dlopencl.c:175-229`) and never called. Whether that costs anything on
+  Windows drivers is unverified.
+- Event waits are one `clWaitForEvents(1, ...)` per event
+  (`opencl.c:4312-4334`).
+- `dt_opencl_finish` blocks on the whole queue (`opencl.c:1823-1836`) at every
+  CPU/GPU transition (`pixelpipe_hb.c:3465-3514`) and from `blend.c`,
+  gaussian, DWT and bilateral cleanup. This removes GPU/CPU overlap.
+- Any OpenCL error restarts the pipe on CPU. After
+  `DT_OPENCL_MAX_ERRORS` (5, `opencl.h:25`) OpenCL is off for the session
+  (`pixelpipe_hb.c:3932-3980`). There is no general handling of the Windows
+  GPU timeout (TDR). `spektrafilm.c:3007-3011` is the one place that splits
+  work per pass to stay inside the driver job timeout. Hypothesis, not
+  confirmed: TDR resets on slow integrated GPUs explain reports of OpenCL
+  being slower than CPU.
+- Kernel cache on Windows is `<binary>.<md5>` (`opencl.c:2404-2411,
+  2633-2640`). Failure cleanup removes only the current name
+  (`opencl.c:2470-2490`), so old hashes stay on disk. Disk space only.
+- Host transfers are blocking writes from pageable memory
+  (`opencl.c:3390-3395`). Not Windows-specific.
+
+## 7. Measurement tooling
+
+- `src/win/getrusage.c:54-79` calls `GetProcessMemoryInfo` as well as
+  `GetProcessTimes`, but the only caller, `dt_get_utime`
+  (`darktable.h:765-769`), uses only `ru_utime`. `GetProcessTimes` is coarse
+  (assumed about 15 ms, not verified).
+- `dt_print` gates argument evaluation on the debug flag
+  (`darktable.h:542-556`), so this cost appears under `-d perf` and in the
+  `--bench-module` paths, which call `dt_get_times` directly
+  (`pixelpipe_hb.c:1725-1736, 2066-2073`).
+
+## 8. Items not specific to Windows
+
+- SQLite sets only `synchronous = OFF`, `journal_mode = MEMORY` and
+  `page_size = 32768` (`database.c:4434-4438`), after open and attach. No
+  `cache_size`, `temp_store` or `mmap_size` anywhere in `src/`. Whether the
+  late `page_size` changes an existing database is not runtime-tested.
+- `quick_check` runs on `data.db` and `library.db` when they already exist
+  (`database.c:4454, 4625`), so startup grows with library size.
+- The memory budget is a fraction of total RAM (default 512/1024,
+  `darktable.c:2332-2350`, `3071-3080`), not free RAM. On Windows the
+  `GlobalMemoryStatusEx` return value is unchecked (`darktable.c:767-770`).
+- With redirected output, stdout and stderr are unbuffered
+  (`src/main.c:172-173`). Cost depends on how much is logged.
+- Worker threads are `omp_get_num_procs()` (`darktable.h:813-820`). No
+  processor-group or hybrid-core policy. Whether it matters depends on the
+  OpenMP runtime and the Windows scheduler.
+
+## Not verified
+
+- Any timing. Nothing was built or run on Windows.
+- winpthreads rwlock and condition variable cost: `dtpthread.h` has no Windows
+  branch, so that cost lives outside this repository.
+- CRT file sharing (`FILE_SHARE_DELETE`), GLib `g_usleep`, GPU timeout
+  behavior, `GetProcessTimes` resolution, ifunc support on MinGW.
+
+## What users can do today
+
+- Compare OpenCL on and off with `darktable -d perf -d opencl`. Integrated
+  GPUs are often slower than the CPU. Run `darktable-cltest` to see devices.
+- Exclude darktable's config, cache and library directories from antivirus
+  scanning.
+- Keep library, cache and images on a local SSD, not a network share or a
+  cloud-synced folder.
+- Raise the memory settings in the processing preferences.
+- For a build from source, do not set `BINARY_PACKAGE_BUILD` (section 1).
