@@ -175,14 +175,18 @@ Run this for each build against its own cache (`cache-fix` for the fixed
 build, `cache-base` for the baseline). The last Test B run of each build must
 have left that cache populated. Shown for the fixed build:
 
-1. Replace one thumbnail with non-empty junk that cannot be decoded. Mip 2 is
-   used by the lighttable at common sizes; pick any image:
+1. Replace every cached size of one image with non-empty junk that cannot be
+   decoded. Which size the lighttable asks for depends on the thumbnail size
+   and the screen, so damaging all of them makes sure the one in use is hit.
+   Cached files are named `<image id>.jpg` under the mip level directories
+   `0` to `4`:
 
    ```bash
-   FILE=$(find "$RUN/cache-fix" -path '*/2/*.jpg' | head -1)
-   echo "$FILE"
-   printf 'damaged thumbnail\n' > "$FILE"
-   ls -l "$FILE"
+   IMGID=1
+   find "$RUN/cache-fix" -name "$IMGID.jpg" | while read -r FILE; do
+       printf 'damaged thumbnail\n' > "$FILE"
+       ls -l "$FILE"
+   done
    ```
 
 2. Start the build with `-d cache` and look at that image in the lighttable
@@ -206,8 +210,8 @@ have left that cache populated. Shown for the fixed build:
 
 Expected with the fix: the message appears in the first launch only, and the
 file is a valid JPEG of normal size afterwards. Make sure the image really
-was displayed, and that the mip level you damaged is the one it used (the
-log lines `grab mip N for ID=...` show which).
+was displayed: image ID 1 must be visible in the lighttable (the log lines
+`grab mip N for ID=...` show which size was requested).
 
 Repeat with `/c/dt-base/bin/darktable.exe` and `cache-base` (logs
 `base-launch1.log`, `base-launch2.log`). Expected there, if Windows refuses to
@@ -216,23 +220,37 @@ present with its junk content. If the baseline behaves the same as the fix,
 the open-handle theory is wrong for this path. That is a useful result as
 well.
 
-## Test D (information only): UNC cache directory
+## Test D (optional, information only): network-style cache path
 
-The fix does not address this, but check that nothing got worse.
+The fix does not address this. Skip it if you have no way to reach a UNC path.
+It checks that nothing got worse when `statvfs` cannot handle the path.
+
+The idea is a cache directory given as a UNC path (`//server/share/...`).
+`src/win/statvfs.c` builds the drive root from the first character of the
+path, so `//` produces an invalid root and the call fails. A local drive's
+administrative share is the easy way to get such a path, if your account can
+use it: `C:\` is `\\localhost\C$`. Check it first:
+
+```bash
+ls //localhost/C$/
+```
+
+If that lists your C: drive, use a directory below it, for example when your
+tests live in `C:\msys64\opt\dt-test`:
 
 ```bash
 /c/dt-fix/bin/darktable-generate-cache.exe --max-mip 2 \
     --core \
-    --cachedir //localhost/c$/dt-test/unc-cache \
+    --cachedir '//localhost/C$/msys64/opt/dt-test/unc-cache' \
     --library $LIB \
     --configdir $CONF \
     --conf cache_disk_backend=true
 ```
 
 Expected on both builds: the message `couldn't determine free space available`
-and no thumbnails written, since `src/win/statvfs.c` only handles drive
-letters. Report whether the fixed build leaves any 0-byte file there. It
-should not, since it no longer creates the file before the check.
+and no thumbnails written. Report whether the fixed build leaves any 0-byte
+file in that directory. It should not, since it no longer creates the file
+before the check. If the `ls` fails, skip this test.
 
 ## What to report
 
