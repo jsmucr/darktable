@@ -1,9 +1,10 @@
 # Windows performance investigation
 
 Source-reading notes on why darktable can be slower on Windows than on Linux.
-Nothing here was measured: it was written on Linux, with no Windows build and
-no profiler. Each item says whether it is a fact about the code or an
-assumption about Windows runtime behavior.
+They were written on Linux, with no Windows build and no profiler, so nothing
+here was measured except the thumbnail cache items in section 2, which were
+tested on Windows afterwards. Each item says whether it is a fact about the
+code or an assumption about Windows runtime behavior.
 
 Findings were reviewed independently by `gpt-5.6-sol` (headless, read-only,
 agent `darktable-reviewer`). Corrections from that review are folded in.
@@ -11,8 +12,9 @@ Line numbers are for the checkout this was written against and will drift.
 
 ## Where to start
 
-1. Thumbnail disk cache write path (section 2). It has a clear bug, a double
-   open and a lock held across file I/O.
+1. Thumbnail disk cache write path (section 2). The double open and the
+   unlink-while-open bugs are fixed and confirmed on Windows. What remains is
+   the lock held across file I/O and the `statvfs` shim failing on UNC paths.
 2. Missing CPU dispatch and generic baseline on Windows binaries (section 1).
    Probably the largest gap, but it is a packaging and toolchain decision.
 3. Short sleeps with no timer resolution control (section 3), once GLib's
@@ -42,6 +44,11 @@ Line numbers are for the checkout this was written against and will drift.
 Files: `src/common/cache.c`, `src/common/mipmap_cache.c`,
 `src/imageio/imageio_jpeg.c`, `src/win/statvfs.c`.
 
+Commit `49ab4c169b` fixed the double open and the unlink-while-open cases
+below, and the results are in "Windows test results" at the end of this
+section. The line numbers and descriptions in this section are for the code
+before that commit.
+
 - The cache mutex is held across file I/O. `dt_cache_get_with_caller` takes
   `cache->lock` at `cache.c:150` and releases it only after the allocate
   callback (`cache.c:216-239`), which opens, reads and decodes the cached JPEG
@@ -57,9 +64,9 @@ Files: `src/common/cache.c`, `src/common/mipmap_cache.c`,
   path a second time (`imageio_jpeg.c:520`), so two handles exist and two
   close events follow.
 - `g_unlink(filename)` runs while `FILE *f` is still open
-  (`mipmap_cache.c:572-577` and `690-696`). Assumption, untested: on Windows
-  the CRT `fopen` omits `FILE_SHARE_DELETE`, so the unlink fails. If so, a
-  failed write leaves a 0-byte file, `g_file_test(EXISTS)` blocks any rewrite
+  (`mipmap_cache.c:572-577` and `690-696`). On Windows the CRT `fopen` omits
+  `FILE_SHARE_DELETE`, so the unlink fails (confirmed, see the results
+  below). A failed write leaves a 0-byte file, `g_file_test(EXISTS)` blocks any rewrite
   (`mipmap_cache.c:645-650`), and the read path sees `len <= 0` and
   regenerates the thumbnail on every access.
 - `statvfs` builds `X:\` from `path[0]` (`statvfs.c:56-66`). A UNC cache
@@ -68,6 +75,40 @@ Files: `src/common/cache.c`, `src/common/mipmap_cache.c`,
   this affects the cache directory only, not the image library.
 - `dt_mipmap_cache_copy_thumbnails` copies 11 files with GIO on duplicate
   creation and ignores errors (`mipmap_cache.c:1706-1735`).
+
+### Windows test results
+
+Tested with the procedure in
+[windows_thumbnail_cache_manual_test.md](windows_thumbnail_cache_manual_test.md):
+an MSYS2 UCRT64 build of the commit before the fix (baseline) and of the fix,
+406 raw images, test directory excluded from Defender. Windows version and
+drive type were not recorded.
+
+- Write path, all five sizes (test A): both builds wrote 2030 files, none
+  empty. The normal path was never the problem.
+- Write timing (test B), three alternating runs of a cold cache:
+
+  | Run | Baseline | Fix |
+  |---|---|---|
+  | 1 | 36.4 s | 36.1 s |
+  | 2 | 45.9 s | 36.7 s |
+  | 3 | 37.9 s | 36.4 s |
+
+  The medians are 37.9 s and 36.4 s, but the gap comes mostly from one slow
+  baseline run. This is no regression, and at most a small gain. Three runs
+  cannot separate it from noise.
+- Damaged cached thumbnail (test C): the baseline did not replace it, the
+  fix did. This confirms that unlinking a file that is still open fails on
+  Windows. The read path now closes the file first.
+- Cache directory given as a UNC path (test D): neither build can write
+  thumbnails there, since the `statvfs` shim only reads the drive letter and
+  reports it cannot determine free space. The baseline left 0-byte files in
+  that directory, because it created the file before the check and could not
+  unlink it. The fix creates only the empty directories. Making UNC cache
+  directories work needs a change to `src/win/statvfs.c`, not done yet.
+- Not exercised: the libjpeg error path change in `imageio_jpeg.c`. It
+  relies on the same open-file behavior, but no test triggered it.
+- Not changed, so not tested: the cache mutex held across file I/O.
 
 ## 3. Sleeps and timer resolution (grep fact, effect unverified)
 
@@ -167,11 +208,12 @@ including `dt_exif_read` during import (`exif.cc:3338-3360`). Cross-platform.
 
 ## Not verified
 
-- Any timing. Nothing was built or run on Windows.
+- Timing outside the thumbnail cache write test above. Only that one was run on
+  Windows, and with three runs per build.
 - winpthreads rwlock and condition variable cost: `dtpthread.h` has no Windows
   branch, so that cost lives outside this repository.
-- CRT file sharing (`FILE_SHARE_DELETE`), GLib `g_usleep`, GPU timeout
-  behavior, `GetProcessTimes` resolution, ifunc support on MinGW.
+- GLib `g_usleep`, GPU timeout behavior, `GetProcessTimes` resolution, ifunc
+  support on MinGW.
 
 ## What users can do today
 
