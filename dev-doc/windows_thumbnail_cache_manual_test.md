@@ -232,7 +232,7 @@ administrative share is the easy way to get such a path, if your account can
 use it: `C:\` is `\\localhost\C$`. Check it first:
 
 ```bash
-ls //localhost/C$/
+ls '//localhost/C$/'
 ```
 
 If that lists your C: drive, use a directory below it, for example when your
