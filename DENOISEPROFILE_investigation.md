@@ -1267,7 +1267,8 @@ Tile stats (fine and mid Lab L energy, chroma spread; none = denoise off):
   alone, and needs a params version.
 
 Then with the 2.5 Y0U0V0 compensation removed as well (`DT_DN_Y0COMP=1`,
-CPU and OpenCL paths, the latter only compiled), against module
+CPU and OpenCL paths; OpenCL checked on PoCL later, see What is not
+claimed here), against module
 defaults in RGB mode, which the 2.5 was added to match (`e8ba78b89a`,
 2021, a year after the row: the 1/wb weighting came in `2447cd0b68`,
 the sqrt(3) and the unit-variance comment that make it 3 sum(1/wb) too
@@ -1381,7 +1382,7 @@ tint of session 10. Session 10's toggle-off comparison also changed the
 matrices and the strength mapping.
 
 `wbexp.patch` (on top of `y0fix.patch`, switch `DT_DN_WBEXP=1`, CPU and
-OpenCL, the latter only compiled) sets all three exponents from the mean
+OpenCL, the latter checked on PoCL later) sets all three exponents from the mean
 coefficient, as toggle-off does, and leaves the per-channel matrices.
 Switched off, PFM byte-identical to an unpatched build (G9 sample with
 capture sharpening). `rpu_wbexp.py` renders as shipped (`ship`), `eq`
@@ -1653,7 +1654,16 @@ Open, waiting on maintainers:
 
 1. **The Y0 row, darktable-org/darktable#23265** (posted 2026-11-26,
    with a follow-up comment on the per-channel exponents, session 17).
-   If accepted: params v13 with a backward-compatibility flag (the
+   rawfiner confirmed the bug on 2026-12-02 ("good catch"), agreed with
+   the fix and with a backward-compatibility flag on the `use_new_vst`
+   pattern, said the 2.5 "can be removed or changed" (he can test values
+   in about three weeks), agreed the demosaic correlation is out of
+   scope, and questioned the exponent point; the reply (2026-12-03) gave
+   the per-channel slopes and the chroma figure
+   (`C:\temp\denoise\compare\wbexp\chromaviz\`, `chromaviz.py`), shared
+   P1378607/610/616 with a note that the user's capture sharpening was
+   much of their G9 trouble, and offered a draft PR.
+   For the PR: params v13 with a backward-compatibility flag (the
    pattern of `fix_anscombe_and_nlmeans_norm` / `use_new_vst`), the 2.5
    Y0U0V0 compensation dropped for new edits, CPU and OpenCL (the user
    tests OpenCL on Windows), a new reference for integration test 0013,
@@ -1732,9 +1742,20 @@ in the notes and in `C:\temp\denoise\compare\`.
 - That the G9 or its JPEG engine does anything in particular; none of its
   processing was inspected.
 - That the findings hold beyond this one ISO 20000 file and one patch.
-- Anything about the OpenCL path: every render here ran on the CPU. The
-  machine is WSL2 (kernel 6.18.58.1-microsoft-standard-WSL2): `/dev/dxg` is
-  there, but the only OpenCL runtime installed is the native AMD APP one
-  (`/etc/OpenCL/vendors/amdocl64_60402_120.icd`), which finds 0 devices
-  (`clinfo -l`, `darktable-cltest`). OpenCL under WSL needs a runtime that
-  goes through `/dev/dxg`; none was tried.
+- Anything about a GPU OpenCL path. Sessions 1-20 ran on the CPU only.
+  The machine is WSL2 (kernel 6.18.58.1-microsoft-standard-WSL2); the
+  AMD OpenCL driver (`/etc/OpenCL/vendors/amdocl64_60402_120.icd`) finds
+  0 devices, ROCm sees only the CPU, and WSL's `/dev/dxg` carries
+  graphics, not OpenCL. Since 2026-12-03 PoCL (CPU OpenCL,
+  `pocl-opencl-icd`, PoCL 5.0) runs darktable's OpenCL code here, enabled
+  per run with `--conf opencl=TRUE --conf
+  clplatform_portablecomputinglanguage=TRUE` (darktable allows PoCL as
+  its only CPU OpenCL device, `src/common/opencl.c:812-816`).
+  `pocl_check.py` (render agent) checked `y0fix.patch` and `wbexp.patch`
+  on both G9 raws: denoiseprofile ran as `process CL0`, CPU and OpenCL
+  agree to max 1.7e-4, the switches change both backends alike (the
+  difference of the changes is under 4.6e-7 RMS), and integration tests
+  0013, 0143 and 0027 pass with OpenCL on PoCL (run from a copy in /tmp,
+  since `run` hard-codes `clplatform_other=TRUE`). Results in
+  `C:\temp\denoise\compare\pocl\`. Not covered: the tiled OpenCL path and
+  real-GPU precision, image and memory limits.
