@@ -10,15 +10,49 @@ Findings were reviewed independently by `gpt-5.6-sol` (headless, read-only,
 agent `darktable-reviewer`). Corrections from that review are folded in.
 Line numbers are for the checkout this was written against and will drift.
 
-## Where to start
+## Status
 
-1. Thumbnail disk cache write path (section 2). The double open and the
-   unlink-while-open bugs are fixed and confirmed on Windows. What remains is
-   the lock held across file I/O and the `statvfs` shim failing on UNC paths.
-2. Missing CPU dispatch and generic baseline on Windows binaries (section 1).
-   Probably the largest gap, but it is a packaging and toolchain decision.
-3. Short sleeps with no timer resolution control (section 3), once GLib's
+Done, on branch `win-perf-investigation`:
+
+- Thumbnail cache write and read path fixed in `49ab4c169b`
+  (`src/common/mipmap_cache.c`, `src/imageio/imageio_jpeg.c`):
+  - the write path no longer opens the target file only to give `statvfs` a
+    path, and the free-space check runs on the cache directory;
+  - the read path closes a cached JPEG before unlinking it when decoding
+    fails;
+  - the libjpeg error path in `dt_imageio_jpeg_write_with_icc_profile` closes
+    its file.
+- The fix was built without warnings and run on Linux
+  (`darktable-generate-cache` wrote all five mip levels, no empty files). It
+  was reviewed independently by a GPT model (a Claude model wrote the change),
+  with no code defects found.
+- It was then tested on Windows in an MSYS2 UCRT64 build, against a baseline
+  build, using
+  [windows_thumbnail_cache_manual_test.md](windows_thumbnail_cache_manual_test.md).
+  Results are in section 2: the open-file unlink bug is real on Windows and
+  the fix removes it, and there is no timing regression.
+
+Not done:
+
+1. UNC or mapped cache directories cannot be written on any build, because
+   `src/win/statvfs.c` builds the drive root from the first character of the
+   path. Use `GetDiskFreeSpaceExW` on the real path instead. Needs another
+   Windows test round.
+2. The cache mutex is held across file I/O (section 2). A cross-platform
+   locking design change, to be discussed before it is written.
+3. CPU dispatch and generic baseline on Windows binaries (section 1). The
+   largest probable gap, but a packaging and toolchain decision. First check
+   whether `target_clones` can work on MinGW at all.
+4. Short sleeps with no timer resolution control (section 3), once GLib's
    `g_usleep` behavior on Windows is confirmed.
+5. Everything in sections 4 to 8 is untouched and unmeasured.
+6. Upstream: no pull request and no `RELEASE_NOTES.md` entry. A PR for the
+   thumbnail cache fix needs the entry in its own commit and a disclosure of
+   the AI assistance. The two dev-doc files are notes, and need not be part of
+   it.
+
+Not recorded and open: the Windows version and drive type of the test machine,
+and a Windows test of the libjpeg error-path change.
 
 ## 1. No runtime CPU dispatch, generic baseline (code fact, effect unmeasured)
 
