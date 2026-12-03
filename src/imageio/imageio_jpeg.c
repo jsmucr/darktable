@@ -509,15 +509,20 @@ int dt_imageio_jpeg_write_with_icc_profile(const char *filename,
   struct dt_imageio_jpeg_error_mgr jerr;
   dt_imageio_jpeg_t jpg;
 
+  // volatile: assigned after setjmp() and read in the error branch
+  FILE *volatile f = NULL;
   jpg.cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = dt_imageio_jpeg_error_exit;
   if(setjmp(jerr.setjmp_buffer))
   {
     jpeg_destroy_compress(&(jpg.cinfo));
+    // close before returning: callers remove the file on failure and Windows
+    // cannot delete one that is still open
+    if(f) fclose(f);
     return 1;
   }
   jpeg_create_compress(&(jpg.cinfo));
-  FILE *f = g_fopen(filename, "wb");
+  f = g_fopen(filename, "wb");
   if(!f) return 1;
   jpeg_stdio_dest(&(jpg.cinfo), f);
 

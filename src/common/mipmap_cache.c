@@ -539,6 +539,7 @@ static void _mipmap_cache_allocate_dynamic(void *data,
       if(f)
       {
         uint8_t *blob = 0;
+        int read_failed = 0;
         fseek(f, 0, SEEK_END);
         const long len = ftell(f);
         if(len <= 0) goto read_error; // coverity madness
@@ -571,10 +572,13 @@ static void _mipmap_cache_allocate_dynamic(void *data,
         if(0)
         {
 read_error:
-          g_unlink(filename);
+          read_failed = 1;
         }
         dt_free_align(blob);
         fclose(f);
+        // unlink only after closing: Windows cannot delete a file that is still open
+        if(read_failed)
+          g_unlink(filename);
       }
     }
   }
@@ -633,66 +637,64 @@ static void _mipmap_cache_deallocate_dynamic(void *data,
                       && mip == DT_MIPMAP_LDR_MAX)))
       {
         // serialize to disk
-        char filename[PATH_MAX] = {0};
-        snprintf(filename, sizeof(filename),
+        char subdir[PATH_MAX] = {0};
+        snprintf(subdir, sizeof(subdir),
                  "%s.d/%d", cache->cachedir, mip);
-        const int mkd = g_mkdir_with_parents(filename, 0750);
+        const int mkd = g_mkdir_with_parents(subdir, 0750);
         if(!mkd)
         {
+          char filename[PATH_MAX] = {0};
           snprintf(filename, sizeof(filename),
                    "%s.d/%d/%" PRIu32 ".jpg", cache->cachedir, (int)mip,
                    _get_imgid(entry->key));
           // Don't write existing files as both performance and
           // quality (lossy jpg) suffer
-          FILE *f = NULL;
-          if(!g_file_test(filename, G_FILE_TEST_EXISTS)
-             && (f = g_fopen(filename, "wb")))
+          if(!g_file_test(filename, G_FILE_TEST_EXISTS))
           {
-            // first check the disk isn't full
+            // first check the disk isn't full; ask for the directory, the file
+            // does not exist yet and dt_imageio_jpeg_write() is the only one
+            // opening it
             struct statvfs vfsbuf;
-            if(!statvfs(filename, &vfsbuf))
-            {
-              const int64_t free_mb = ((vfsbuf.f_frsize * vfsbuf.f_bavail) >> 20);
-              if(free_mb < 100)
-              {
-                dt_print(DT_DEBUG_ALWAYS,
-                         "[mipmap_cache] aborting image write as only %" PRId64 " MB free to write %s",
-                         free_mb, filename);
-                goto write_error;
-              }
-            }
-            else
+            const int64_t free_mb = statvfs(subdir, &vfsbuf)
+              ? -1
+              : (int64_t)((vfsbuf.f_frsize * vfsbuf.f_bavail) >> 20);
+            if(free_mb < 0)
             {
               dt_print(DT_DEBUG_ALWAYS,
                        "[mipmap_cache] aborting image write since couldn't determine free space available to write %s",
                        filename);
-              goto write_error;
             }
-
-            const int cache_quality = dt_conf_get_int("database_cache_quality");
-            const uint8_t *exif = NULL;
-            int exif_len = 0;
-            if(dsc->color_space == DT_COLORSPACE_SRGB)
+            else if(free_mb < 100)
             {
-              exif = dt_mipmap_cache_exif_data_srgb;
-              exif_len = dt_mipmap_cache_exif_data_srgb_length;
+              dt_print(DT_DEBUG_ALWAYS,
+                       "[mipmap_cache] aborting image write as only %" PRId64 " MB free to write %s",
+                       free_mb, filename);
             }
-            else if(dsc->color_space == DT_COLORSPACE_ADOBERGB)
+            else
             {
-              exif = dt_mipmap_cache_exif_data_adobergb;
-              exif_len = dt_mipmap_cache_exif_data_adobergb_length;
-            }
-            if(dt_imageio_jpeg_write(filename,
-                                     (uint8_t *)entry->data + sizeof(*dsc),
-                                     dsc->width, dsc->height,
-                                     MIN(100, MAX(10, cache_quality)),
-                                     exif, exif_len))
-            {
-write_error:
-              g_unlink(filename);
+              const int cache_quality = dt_conf_get_int("database_cache_quality");
+              const uint8_t *exif = NULL;
+              int exif_len = 0;
+              if(dsc->color_space == DT_COLORSPACE_SRGB)
+              {
+                exif = dt_mipmap_cache_exif_data_srgb;
+                exif_len = dt_mipmap_cache_exif_data_srgb_length;
+              }
+              else if(dsc->color_space == DT_COLORSPACE_ADOBERGB)
+              {
+                exif = dt_mipmap_cache_exif_data_adobergb;
+                exif_len = dt_mipmap_cache_exif_data_adobergb_length;
+              }
+              // the file is closed when this returns, so removing a partial
+              // one is safe on Windows as well
+              if(dt_imageio_jpeg_write(filename,
+                                       (uint8_t *)entry->data + sizeof(*dsc),
+                                       dsc->width, dsc->height,
+                                       MIN(100, MAX(10, cache_quality)),
+                                       exif, exif_len))
+                g_unlink(filename);
             }
           }
-          if(f) fclose(f);
         }
       }
     }
