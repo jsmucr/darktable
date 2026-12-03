@@ -56,69 +56,111 @@ and `C:\dt-fix\bin`.
 If you only want to check that it works and not compare, build the fix only
 and skip tests B and C.
 
-## 2. Test data
+## 2. Test data and directories
 
-- Pick a folder of images on a local drive, not a network share. For test B
-  you want several hundred raw files. Copies of a few files are fine.
-- Every run below uses throwaway directories, so it does not touch your real
-  library or cache. Make a fresh set per run:
+Pick a folder of images on a local drive, not a network share. For test B you
+want several hundred raw files. Copies of a few files are fine.
+
+Everything below uses throwaway directories, so it does not touch your real
+library or cache. The layout matters:
+
+- One config directory and one library, shared by both builds. The images get
+  the same IDs in both, and the cache subdirectory name is a hash of the
+  library path, so it comes out the same for both builds.
+- One cache directory per build (`cache-base`, `cache-fix`). Never point both
+  builds at the same cache. The write path skips thumbnails that already exist,
+  so the second build would find the first one's files and write nothing.
+- A throwaway cache for the import step, deleted afterwards, so the import
+  does not pre-fill either test cache.
 
 ```bash
 RUN=/c/dt-test/run1
 rm -rf "$RUN"
 mkdir -p "$RUN"
+
+# the same paths in Windows form, for darktable's own arguments
+WRUN=C:/dt-test/run1
+CONF=$WRUN/conf
+LIB=$WRUN/lib.db
+
 # options after --core go to the darktable core, for the generate-cache tool
-CORE="--core --configdir C:/dt-test/run1/conf --cachedir C:/dt-test/run1/cache --library C:/dt-test/run1/lib.db --conf cache_disk_backend=true"
+CORE_BASE="--core --configdir $CONF --library $LIB --cachedir $WRUN/cache-base --conf cache_disk_backend=true"
+CORE_FIX="--core --configdir $CONF --library $LIB --cachedir $WRUN/cache-fix --conf cache_disk_backend=true"
 ```
 
 Antivirus can dominate the numbers. Run once with the test directory
 `C:\dt-test` excluded from scanning and once without, and say which is which.
 
+## Import once
+
+Import with either build (the library format is the same). Start the
+GUI with the shared config and library and the throwaway cache:
+
+```bash
+/c/dt-fix/bin/darktable.exe --configdir $CONF --library $LIB \
+    --cachedir $WRUN/cache-import
+```
+
+Import the image folder, wait for the import to finish, close darktable, then
+remove the import cache and keep a pristine copy of the library:
+
+```bash
+rm -rf "$RUN/cache-import"
+cp "$RUN/lib.db" "$RUN/lib-pristine.db"
+```
+
 ## Test A: write path works, no empty files
 
-Goal: the fixed build writes valid thumbnails and leaves no 0-byte files.
+Goal: each build writes valid thumbnails and leaves no 0-byte files.
 
-1. Import the images with the fixed build: start `C:\dt-fix\bin\darktable.exe`
-   with `--configdir`, `--cachedir` and `--library` pointing at the run
-   directory, import the folder, wait for thumbnails, close darktable.
-2. Generate all sizes:
+1. Fixed build, all sizes:
 
    ```bash
-   /c/dt-fix/bin/darktable-generate-cache.exe --max-mip 4 $CORE
+   /c/dt-fix/bin/darktable-generate-cache.exe --max-mip 4 $CORE_FIX
    ```
 
-3. Count the files, and look for empty ones:
+2. Count the files, and look for empty ones:
 
    ```bash
-   find "$RUN/cache" -name '*.jpg' | wc -l
-   find "$RUN/cache" -name '*.jpg' -size 0
+   find "$RUN/cache-fix" -name '*.jpg' | wc -l
+   find "$RUN/cache-fix" -name '*.jpg' -size 0
    ```
 
-Expected: a file count of images times 5 (mips 0 to 4) for images that
-processed successfully, and no output from the second `find`. Fewer files
-usually mean an image failed to load. Check a few jpgs open in an image viewer.
+3. Baseline build, into its own cache:
 
-Repeat with the baseline build. Report whether it also gives no empty files.
-If it does produce some, that confirms the open-handle problem.
+   ```bash
+   /c/dt-base/bin/darktable-generate-cache.exe --max-mip 4 $CORE_BASE
+   find "$RUN/cache-base" -name '*.jpg' | wc -l
+   find "$RUN/cache-base" -name '*.jpg' -size 0
+   ```
+
+Expected for the fix: a file count of images times 5 (mips 0 to 4) for
+images that processed successfully, and no output from the `-size 0` search.
+Fewer files usually mean an image failed to load. Open a few jpgs in an image
+viewer.
+
+Report whether the baseline also gives no empty files. If it produces some,
+that confirms the open-handle problem.
 
 ## Test B: write timing, baseline against fix
 
 Goal: see whether dropping the second open changes the time to fill the cache.
 
-Use the same imported library for both builds, and a fresh cache directory
-for each run. Copy `lib.db` and `conf` once after importing, then restore
-them before every run so both start from the same state.
+Each run starts from an empty cache for that build and from the same library:
 
 ```bash
-rm -rf "$RUN/cache"
-time /c/dt-base/bin/darktable-generate-cache.exe --max-mip 4 $CORE
-rm -rf "$RUN/cache"
-time /c/dt-fix/bin/darktable-generate-cache.exe --max-mip 4 $CORE
+rm -rf "$RUN/cache-base"
+cp "$RUN/lib-pristine.db" "$RUN/lib.db"
+time /c/dt-base/bin/darktable-generate-cache.exe --max-mip 4 $CORE_BASE
+
+rm -rf "$RUN/cache-fix"
+cp "$RUN/lib-pristine.db" "$RUN/lib.db"
+time /c/dt-fix/bin/darktable-generate-cache.exe --max-mip 4 $CORE_FIX
 ```
 
 Run each three times, alternating, and take the median. Note the image count
 and whether antivirus was on. Add `-d perf` after `--core` if you want the
-tool's own timings.
+tool's own timings. The Test A runs do not count, they are warm-up.
 
 Expected: the fix is no slower, and possibly a few percent faster. A large
 difference either way is worth reporting. Most of the time is JPEG encoding
@@ -129,46 +171,50 @@ and image decoding, so a small change here is normal.
 Goal: the read path (change 2) removes a bad cache file and the thumbnail is
 rewritten, instead of failing on every launch.
 
-1. After test A, with the fixed build's cache, replace one thumbnail with
-   non-empty junk that cannot be decoded. Mip 2 is used by the lighttable at common
-   sizes; pick any image:
+Run this for each build against its own cache (`cache-fix` for the fixed
+build, `cache-base` for the baseline). The last Test B run of each build must
+have left that cache populated. Shown for the fixed build:
+
+1. Replace one thumbnail with non-empty junk that cannot be decoded. Mip 2 is
+   used by the lighttable at common sizes; pick any image:
 
    ```bash
-   FILE=$(find "$RUN/cache" -path '*/2/*.jpg' | head -1)
+   FILE=$(find "$RUN/cache-fix" -path '*/2/*.jpg' | head -1)
    echo "$FILE"
    printf 'damaged thumbnail\n' > "$FILE"
    ls -l "$FILE"
    ```
 
-2. Start the fixed build with `-d cache` and look at that image in the
-   lighttable (scroll to it, or use a collection with only that image). Send
-   the log somewhere you can read it:
+2. Start the build with `-d cache` and look at that image in the lighttable
+   (scroll to it, or use a collection with only that image). Send the log
+   somewhere you can read it:
 
    ```bash
    /c/dt-fix/bin/darktable.exe -d cache \
-       --configdir C:/dt-test/run1/conf --cachedir C:/dt-test/run1/cache \
-       --library C:/dt-test/run1/lib.db 2> "$RUN/launch1.log"
+       --configdir $CONF --library $LIB --cachedir $WRUN/cache-fix \
+       2> "$RUN/fix-launch1.log"
    ```
 
-   With stderr redirected like this, `launch1.log` is the log. If it is
-   empty, check that `-d cache` was parsed and that the damaged image was
-   really displayed. Only a launch without redirection writes to
+   With stderr redirected like this, the file is the log. If it is empty,
+   check that `-d cache` was parsed and that the damaged image was really
+   displayed. Only a launch without redirection writes to
    `%USERPROFILE%\Documents\Darktable\darktable-log.txt`.
-3. Close darktable. Check `grep "failed to decompress" "$RUN/launch1.log"`
+3. Close darktable. Check `grep "failed to decompress" "$RUN/fix-launch1.log"`
    and `ls -l "$FILE"`.
 4. Start it again the same way, view the same image, close it, and grep the
-   second log (`launch2.log`) for the same message.
+   second log (`fix-launch2.log`) for the same message.
 
 Expected with the fix: the message appears in the first launch only, and the
 file is a valid JPEG of normal size afterwards. Make sure the image really
 was displayed, and that the mip level you damaged is the one it used (the
 log lines `grab mip N for ID=...` show which).
 
-Repeat with the baseline build on a freshly damaged copy. Expected there, if
-Windows refuses to delete an open file: the message in both launches, and the
-damaged file still present with its junk content. If the baseline
-behaves the same as the fix, the open-handle theory is wrong for this path.
-That is a useful result as well.
+Repeat with `/c/dt-base/bin/darktable.exe` and `cache-base` (logs
+`base-launch1.log`, `base-launch2.log`). Expected there, if Windows refuses to
+delete an open file: the message in both launches, and the damaged file still
+present with its junk content. If the baseline behaves the same as the fix,
+the open-handle theory is wrong for this path. That is a useful result as
+well.
 
 ## Test D (information only): UNC cache directory
 
@@ -178,8 +224,8 @@ The fix does not address this, but check that nothing got worse.
 /c/dt-fix/bin/darktable-generate-cache.exe --max-mip 2 \
     --core \
     --cachedir //localhost/c$/dt-test/unc-cache \
-    --library C:/dt-test/run1/lib.db \
-    --configdir C:/dt-test/run1/conf \
+    --library $LIB \
+    --configdir $CONF \
     --conf cache_disk_backend=true
 ```
 
