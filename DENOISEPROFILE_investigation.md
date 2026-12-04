@@ -1616,6 +1616,55 @@ mid luma (texture), relative to no sharpening and no raw denoise:
 - The edge/flat gain metric is not meaningful across denoisers (any
   denoiser lowers both); the table uses noise and texture instead.
 
+## Session 22: the fix as a versioned change
+
+Branch `denoiseprofile-y0-normalization` (user's fork), from upstream
+master `b8f5ae8fa9`, two commits:
+
+- `f6c3d3c2b3` "denoiseprofile: fix Y0U0V0 luma normalization": params
+  v13 adds `fix_y0u0v0_norm` ($DEFAULT TRUE, also set in
+  `reload_defaults()` and the "wavelets: chroma only" preset, which now
+  registers with `self->version()`). On: Y0 row 1/(sqrt(3) wb_c) and
+  Y0U0V0 strength compensation 1.0, CPU and OpenCL through one helper
+  (`_wavelets_compensate_strength()`). Off: the old row and 2.5, kept
+  byte for byte. `legacy_params()` upgrades v12 to v13 with the flag off
+  (calloc, append-only). The GUI shows the toggle only while off,
+  hidden again from `gui_changed()` once enabled. `Fixes #23265`.
+- `8816de0ba1`: the `RELEASE_NOTES.md` entry under Bug Fixes.
+
+Verification (`y0pr_verify.py`, render agent, claude-sonnet-5.5; results
+`C:\temp\denoise\compare\y0pr\`, archive `scratch\y0pr.tar`): 5 images
+(G9 ISO 3200 and 20000, Nikon D7200, Olympus E-PL1, the user's own
+history) x 6 variants (Y0U0V0 defaults and strong, wavelets auto, the
+user's chroma-only preset, RGB defaults, non-local means auto), CPU and
+OpenCL on PoCL, PFM byte comparison:
+
+- v12 edits and v13 with the flag off render identically to upstream;
+  v13 with the flag on renders identically to `y0fix.patch` with
+  `DT_DN_Y0FIX=1 DT_DN_Y0COMP=1`; RGB and non-local means do not change.
+- Integration tests 0013, 0143 and 0027 pass on CPU and PoCL; their
+  XMPs are versions 10/11 and go through the upgrade chain with the flag
+  off, so no reference changes.
+- CPU against OpenCL agrees to about 1e-5 untiled. On the D7200 file,
+  which PoCL processes in tiles, it differs by max 3.8e-3 / RMS 2.8e-4
+  with the flag on, against max 4.8e-3 / RMS 5.4e-5 upstream; the
+  OpenCL path computes its thresholds per tile, the CPU path over the
+  whole image, and the change does not touch that.
+- Builds with OpenCL on and off without warnings.
+
+Review (gpt-reviewer, GPT-5.6 Sol; implementation by Claude Opus 5.5):
+math checked over a million white balances, struct layouts and the
+whole upgrade chain from v1 under sanitizers, generated introspection,
+preset behavior in the database (built-ins are recreated at startup,
+user presets upgrade with the flag off), builds with OpenCL on and off.
+One blocking defect, the toggle staying visible once enabled, fixed in
+`gui_changed()`, with the tooltip wording and the preset version; the
+re-review found nothing blocking, and a re-render confirmed the fixes
+changed no output. The user then tried the build in the GUI.
+
+Not covered: a real GPU (the user's Windows machine), the tiled OpenCL
+path matched against CPU tiles, an integration test for the fixed path.
+
 ## Round 1 TODOs
 
 1. **Done (session 4): what produces the dark specks.** The concave
@@ -1663,12 +1712,13 @@ Open, waiting on maintainers:
    (`C:\temp\denoise\compare\wbexp\chromaviz\`, `chromaviz.py`), shared
    P1378607/610/616 with a note that the user's capture sharpening was
    much of their G9 trouble, and offered a draft PR.
-   For the PR: params v13 with a backward-compatibility flag (the
-   pattern of `fix_anscombe_and_nlmeans_norm` / `use_new_vst`), the 2.5
-   Y0U0V0 compensation dropped for new edits, CPU and OpenCL (the user
-   tests OpenCL on Windows), a new reference for integration test 0013,
-   a default strength chosen with the maintainers, optionally one
-   transform exponent in Y0U0V0 mode.
+   The fix is on branch `denoiseprofile-y0-normalization` of the user's
+   fork (upstream master `b8f5ae8fa9` + `f6c3d3c2b3` code, `8816de0ba1`
+   release note), worktree `/home/smuj/git/darktable-y0`; no PR opened
+   yet, the user tested it in the GUI (session 22). Still open for
+   rawfiner: the compensation value and the default strength, optionally
+   one transform exponent in Y0U0V0 mode, an integration test for the
+   fixed path (darktable-tests repo).
 2. **Capture sharpening's threshold** (sessions 18-19), not yet drafted:
    held until #23265 gets a response. Report as a bounded finding (the
    ISO-based estimate is fixed above ISO 1000 and the mask opens on noise
