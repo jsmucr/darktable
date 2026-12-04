@@ -1662,8 +1662,17 @@ One blocking defect, the toggle staying visible once enabled, fixed in
 re-review found nothing blocking, and a re-render confirmed the fixes
 changed no output. The user then tried the build in the GUI.
 
-Not covered: a real GPU (the user's Windows machine), the tiled OpenCL
-path matched against CPU tiles, an integration test for the fixed path.
+Not covered: the tiled OpenCL path matched against CPU tiles, an
+integration test for the fixed path.
+
+Real GPU (2026-12-04, the user's Windows machine, Radeon 780M `gfx1103`,
+AMD driver 3661.0, build `8816de0ba1`): the darkroom log shows
+denoiseprofile as `process CL0` on every full-pipe render, no fallback
+and no tiling. CPU and OpenCL 16-bit TIFF exports of P1366517 with the
+fix on (module defaults on top of the user's chroma preset) differ by
+RMSE 7.2e-6 and at most 76/65535, no pixel by 0.5/255 or more; that
+includes the other modules running on the GPU. No pipe log of the
+export itself.
 
 ## Round 1 TODOs
 
