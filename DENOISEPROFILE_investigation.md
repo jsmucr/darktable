@@ -114,7 +114,9 @@ in-camera noise reduction at its default (0).
 - **The default Y0U0V0 mode has a normalization bug** (sessions 15-16):
   the luma row of the conversion matrix is 3 sum(1/wb) too large, so the
   default barely denoises luma on every camera tested (15). Reported as
-  darktable-org/darktable#23265.
+  darktable-org/darktable#23265, fixed in PR #23353 (sessions 22-23),
+  which also gives Y0U0V0 mode one transform exponent for all channels
+  (session 17's chroma leak), as rawfiner agreed.
 - **At high ISO, capture sharpening sharpens the noise before denoise
   sees it** (sessions 18-20): its threshold comes from ISO and stops
   scaling above ISO 1000. The user's setting (0.33) covers the whole
@@ -1674,6 +1676,57 @@ RMSE 7.2e-6 and at most 76/65535, no pixel by 0.5/255 or more; that
 includes the other modules running on the GPU. No pipe log of the
 export itself.
 
+## Session 23: one transform exponent in the PR
+
+rawfiner on #23265 (2026-12-18): "I agree that wb adaptive p can result
+in worse U0 and V0 cancellation. I am ok with the fact of having a
+unique p for all channels." Added to #23353 as two more commits under
+the same v13 flag, as the user decided (same PR, reuse the flag, Y0U0V0
+only):
+
+- `a98195acdb` "denoiseprofile: one transform exponent for all channels
+  in Y0U0V0 mode": `_wavelets_exponent_wb()` gives `process_wavelets()`
+  and `process_wavelets_cl()` the mean coefficient for all three
+  exponents when the mode is Y0U0V0 and the flag is on, and wb unchanged
+  otherwise; the matrices keep the per-channel coefficients. The flag is
+  renamed `fix_y0u0v0` ("fix Y0U0V0 conversion"), and the tooltip covers
+  both fixes. `Related: #23265`.
+- `0ecee6c529`: the release note covers both fixes.
+
+The exponent comes from the mean of the coefficients, as `wbexp.patch`
+measured in session 17 and as the transform already does with the
+adaptive option off. The user had no preference; the reply leaves the
+choice to rawfiner.
+
+Verification (`y0pr_verify.py` with `Y0PR_WBEXP=1`, the env reference
+being upstream + `y0fix.patch` + `wbexp.patch`, plugins in
+`/tmp/y0exp/plugins`; render agent, claude-sonnet-5.5, plus the E-PL1
+run by hand after the agent's re-run skipped it; results
+`C:\temp\denoise\compare\y0exp\`, archive `scratch\y0exp.tar`), the
+same 5 images x 6 variants as session 22, CPU and PoCL:
+
+- v12 and v13 with the flag off byte-identical to upstream; flag on
+  byte-identical to the env build with `DT_DN_Y0FIX=1 DT_DN_Y0COMP=1
+  DT_DN_WBEXP=1`; RGB and non-local means unchanged with the flag on.
+- Flag on vs off (Y0U0V0 variants): RMS 0.005-0.07, max 0.15-0.90.
+- CPU vs OpenCL untiled max 1.2e-5 to 6.9e-5. The tiled D7200 differs
+  by max 3.6e-3 / RMS 2.2e-4, the same as the env build (E2), against
+  4.8e-3 upstream: the per-tile thresholds of the OpenCL path again.
+- Integration tests 0013, 0143, 0027 pass on CPU and PoCL.
+- Full build without warnings; the module's translation unit also
+  compiles without `HAVE_OPENCL`. A later tooltip and comment rewording
+  left the machine code identical (objdump).
+
+Review (gpt-reviewer, GPT-5.6 Sol; implementation by Claude Opus 5.5):
+no blocking findings. Checked by execution: bit-identical p on the
+unchanged paths over 4.5 million samples, re-averaging equal
+coefficients changes no bit, gray input cancels in U0/V0 only with one
+exponent, struct sizes 416/420 from DWARF, rename complete. Two wording
+fixes taken: the tooltip read as if the corrected normalization caused
+the weak denoising, and the helper comment claimed a per-channel `/ wb`
+scaling that only the RGB transform has (Y0U0V0 keeps wb in the
+matrices and the backtransform bias).
+
 ## Round 1 TODOs
 
 1. **Done (session 4): what produces the dark specks.** The concave
@@ -1723,11 +1776,13 @@ Open, waiting on maintainers:
    much of their G9 trouble, and offered a draft PR.
    The fix is on branch `denoiseprofile-y0-normalization` of the user's
    fork (upstream master `b8f5ae8fa9` + `f6c3d3c2b3` code, `8816de0ba1`
-   release note), worktree `/home/smuj/git/darktable-y0`; no PR opened
-   yet, the user tested it in the GUI (session 22). Still open for
-   rawfiner: the compensation value and the default strength, optionally
-   one transform exponent in Y0U0V0 mode, an integration test for the
-   fixed path (darktable-tests repo).
+   release note), worktree `/home/smuj/git/darktable-y0`, opened as
+   darktable-org/darktable#23353 on 2026-12-04 after the user's GUI and
+   Radeon 780M tests (session 22). rawfiner agreed to one exponent for
+   all channels on 2026-12-18; added to the PR under the same flag
+   (session 23, `a98195acdb`, `0ecee6c529`). Still open for
+   rawfiner: the compensation value and the default strength, an
+   integration test for the fixed path (darktable-tests repo).
 2. **Capture sharpening's threshold** (sessions 18-19), not yet drafted:
    held until #23265 gets a response. Report as a bounded finding (the
    ISO-based estimate is fixed above ISO 1000 and the mask opens on noise

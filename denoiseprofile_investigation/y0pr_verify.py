@@ -1,6 +1,8 @@
-# verify the denoise (profiled) params v13 change (fix_y0u0v0_norm) before
-# review: old edits must render as before, new ones as y0fix.patch with
-# DT_DN_Y0FIX=1 DT_DN_Y0COMP=1, on CPU and on OpenCL (PoCL)
+# verify the denoise (profiled) params v13 change (fix_y0u0v0_norm, renamed
+# fix_y0u0v0 in session 23) before review: old edits must render as before,
+# new ones as y0fix.patch with DT_DN_Y0FIX=1 DT_DN_Y0COMP=1 (plus
+# wbexp.patch and DT_DN_WBEXP=1 when Y0PR_WBEXP=1), on CPU and on OpenCL
+# (PoCL)
 #
 #   python3 y0pr_verify.py images <workdir> <resultdir> [image]...
 #   python3 y0pr_verify.py integration <workdir> <resultdir>
@@ -78,6 +80,10 @@ PLUGINS = os.environ.get('PLUGINS', '/tmp/y0pr/plugins')
 SRC_INTEGRATION = os.path.join(os.path.dirname(HERE), 'src', 'tests',
                                'integration')
 ENV = {'DT_DN_Y0FIX': '1', 'DT_DN_Y0COMP': '1'}
+# Y0PR_WBEXP=1 (session 23): the flag also sets one transform exponent in
+# Y0U0V0 mode, so the env plugin carries wbexp.patch as well
+if os.environ.get('Y0PR_WBEXP'):
+    ENV['DT_DN_WBEXP'] = '1'
 CL_CONF = ('--conf', 'opencl=TRUE',
            '--conf', 'clplatform_portablecomputinglanguage=TRUE')
 WF = '/c/temp/denoise/workflow'
@@ -385,7 +391,8 @@ def run_image(img, work, result, pool, procs):
                 rows.add(chk, v, be, same, ev)
             ref = f'env_v12_{v}_{be}' if y0 else f'up_v12_{v}_{be}'
             same = cmp_files(pfm(f'fix_v13f1_{v}_{be}'), pfm(ref))
-            what = 'env v12 with DT_DN_Y0FIX=1 DT_DN_Y0COMP=1' if y0 \
+            what = ('env v12 with ' + ' '.join(f'{k}={v}' for k, v in
+                                               ENV.items())) if y0 \
                 else 'upstream v12'
             if same:
                 ev = f'cmp identical to {what}'
