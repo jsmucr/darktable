@@ -1820,6 +1820,14 @@ Low priority:
    (sessions 3, 5), both unlike what the module sees. A hypothesis that
    would need a simulation study (white CFA noise through demosaic,
    measured both ways) before it means anything.
+4. **Specks with the fix on** (the user's test, 2026-12-22): on
+   P1378616 with the PR build the default is usable and strength 4 is
+   far too strong, but single-pixel specks remain at both, and the user
+   removes them with the hot pixels module. Expected from session 4 (the
+   transform's dark tail through soft thresholding) and session 10
+   (capture sharpening multiplies them). Deferred by the user. When
+   resumed: count specks with the fix on over capture sharpening
+   threshold (0.33 to 0.6) and "preserve shadows" (0.5 to inferred).
 
 Closed:
 
