@@ -1727,6 +1727,29 @@ the weak denoising, and the helper comment claimed a per-channel `/ wb`
 scaling that only the RGB transform has (Y0U0V0 keeps wb in the
 matrices and the backtransform bias).
 
+Rebase (2026-12-22, after the 5.8.0 release; denoise (profiled) is
+still v12 in `release-5.8.0`, so v13 is unreleased): the four commits
+were re-applied on upstream master `bc1c87af7a` and force-pushed (old
+head kept locally as `y0-pre-rebase`). New hashes: `61c29f4f9e`
+(was `f6c3d3c2b3`), `118ec915b7` (`8816de0ba1`), `63ee998409`
+(`a98195acdb`), `02bd875943` (`0ecee6c529`). Two changes: the release
+note replaces the `- N/A` of the reset template under Bug Fixes, and
+`_wavelets_exponent_wb()` uses upstream's new `mean3f()` (`485aaa4fb9`)
+as `compute_wb_factors()` now does. Every commit builds on its own, no
+warnings. Re-verified (render agent plus one re-run by hand; results
+`C:\temp\denoise\compare\y0rebase\`, archive `scratch\y0rebase.tar`):
+G9 ISO 20000 and E-PL1, all variants, CPU and PoCL, 0 FAIL, with the
+env reference also switched to `mean3f()`; CPU vs OpenCL max 1.2e-5 and
+4.5e-5; integration tests 0013, 0143, 0027 pass. The first E-PL1 run
+had 17 FAIL rows because its upstream OpenCL renders ran on CPU: the
+changed kernels had to be rebuilt, and two renders writing the kernel
+cache at once failed ("problems while writing OpenCL kernel files",
+`basic.cl` failed to compile). Kept as
+`olympus_epl1.kernelcache-race.json`; the re-run with a warm cache
+passed. Review of the rebase (gpt-reviewer, GPT-5.6 Sol): no blocking
+findings; only the two intended differences, messages and release-note
+text unchanged.
+
 ## Round 1 TODOs
 
 1. **Done (session 4): what produces the dark specks.** The concave
@@ -1775,12 +1798,13 @@ Open, waiting on maintainers:
    P1378607/610/616 with a note that the user's capture sharpening was
    much of their G9 trouble, and offered a draft PR.
    The fix is on branch `denoiseprofile-y0-normalization` of the user's
-   fork (upstream master `b8f5ae8fa9` + `f6c3d3c2b3` code, `8816de0ba1`
-   release note), worktree `/home/smuj/git/darktable-y0`, opened as
+   fork, worktree `/home/smuj/git/darktable-y0`, opened as
    darktable-org/darktable#23353 on 2026-12-04 after the user's GUI and
    Radeon 780M tests (session 22). rawfiner agreed to one exponent for
    all channels on 2026-12-18; added to the PR under the same flag
-   (session 23, `a98195acdb`, `0ecee6c529`). Still open for
+   (session 23). Rebased on 2026-12-22 onto upstream master
+   `bc1c87af7a` (after 5.8.0): `61c29f4f9e`, `118ec915b7`,
+   `63ee998409`, `02bd875943`. Still open for
    rawfiner: the compensation value and the default strength, an
    integration test for the fixed path (darktable-tests repo).
 2. **Capture sharpening's threshold** (sessions 18-19), not yet drafted:
