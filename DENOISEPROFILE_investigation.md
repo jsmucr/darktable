@@ -1750,6 +1750,166 @@ passed. Review of the rebase (gpt-reviewer, GPT-5.6 Sol): no blocking
 findings; only the two intended differences, messages and release-note
 text unchanged.
 
+## Session 24: specks at the module's defaults with the fix
+
+The user's test of the PR: a fresh instance at the defaults, fix on, in
+their P1378616 history (capture sharpening radius 0.87, threshold
+0.33), leaves "plenty of specks all around the image". Not a PR
+problem; the question is why the method leaves them.
+
+`specks2.py` renders P1378616 with the user's history and the PR build,
+changing only denoise (profiled), capture sharpening and an appended hot
+pixels entry, and cuts the `tradeoff.py` regions (results
+`C:\temp\denoise\compare\specks2\`, montages `wall_2x.jpg`,
+`grass_2x.jpg`). Its 10%-off-the-5x5-median count turned out to be a
+grain count at this ISO (tens of thousands per region), and
+`specks_tail.py`'s count relative to the grain breaks down where the
+grain is smoothed to zero, so the numbers here count isolated speck
+centres (strict 3x3 extrema of the 5x5-median residual) beyond a fixed
+step of 20% and 40% of the region mean, bright / dark:
+
+| variant | wall > 20% | wall > 40% | grass > 40% | rock > 40% |
+|---|---|---|---|---|
+| camera JPEG | 0/0 | 0/0 | 0/0 | 0/0 |
+| no denoise, no capture sharpening | 6223/6588 | 2009/2502 | 916/1327 | 91/387 |
+| defaults, capture sharpening 0.33 (the user's test) | 6857/6588 | 4176/3506 | 3731/3368 | 1054/1088 |
+| defaults, capture sharpening off | 1946/2267 | 144/306 | 111/332 | 9/27 |
+| defaults, capture sharpening 0.60 | 1988/2311 | 158/313 | 147/371 | 67/70 |
+| defaults, preserve shadows 0.5 | 6689/6366 | 3860/2827 | 3172/2196 | 1073/893 |
+| defaults, preserve shadows 0.5, no capture sharpening | 1559/1515 | 127/131 | 74/71 | 12/8 |
+| defaults, preserve shadows 0 | 6599/6219 | 3778/2452 | 2886/1334 | 1217/839 |
+| defaults, strength 4 (with or without capture sharpening) | 0/0 | 0/0 | 0/0 | 0/0 |
+| defaults, no capture sharpening, hot pixels 0.5 | 1942/2267 | 144/306 | 111/332 | 9/27 |
+
+- **Most of the user's specks come from capture sharpening at 0.33**:
+  with it, the defaults leave twice as many 40% specks on the wall as
+  an undenoised, unsharpened render. Its mask covers the frame at this
+  ISO (session 18), so it turns grain into specks before denoise. At
+  0.60 the count is back at the unsharpened level, as sessions 18-19
+  predict.
+- **Without it, the defaults still leave specks**: about 450 per region
+  beyond 40% on the wall and about 4200 beyond 20%, where the JPEG has
+  none. Dark ones outnumber bright 2:1 at 40%. "Preserve shadows" 0.5
+  makes them symmetric and removes the dark excess (127/131), as session
+  4's dark-tail mechanism predicts; the bright ones it does not touch.
+- **Strength 4 removes them on these regions** but flattens everything
+  (wall fine band 0.0001, bird fine 0.0022 against 0.0247): plastic. The
+  user's report of specks at strength 4 is not reproduced on these four
+  regions.
+- **Hot pixels changes nothing** at strength 0.25-1.0: it only replaces
+  a photosite brighter than all four same-color neighbors by a factor of
+  2/strength (`src/iop/hotpixels.c:102-132`, `:480`), which ISO 20000
+  grain does not reach. Whatever the user removes with it is not these.
+
+Trace (scratch worktree `/home/smuj/git/darktable-specks` on the PR
+branch with `instrumentation.patch`, its own build; `specks_trace.py` on
+the wall and grass crops, defaults with the fix, capture sharpening
+off; log `/tmp/kiro-logs/specks-trace-20261223-102214.log`):
+
+- **The specks are ordinary grain, not input outliers.** Bright specks
+  have a median input z of 2.3, dark ones 2.0 (controls 0.6); only 5%
+  and 0% exceed 4 sigma at the input. Every speck (100%) has a finest
+  band (scale 0) luma coefficient beyond its threshold, at a median 2.7
+  thresholds; at scale 1 only 17-19% do, about as many as for random
+  pixels. So the specks are the finest band's largest noise
+  coefficients, kept minus the threshold.
+- **The cause: the finest band's luma noise is 3.1x what the module
+  assumes, and BayesShrink reads the excess as signal.** The module
+  assumes unit noise in Y0 at scale 0 and varf^s below it. Measured on
+  the wall (robust sigma of the Y0 detail bands): 3.14, 1.02, 0.44,
+  0.22, 0.12 against 1, 0.52, 0.27, 0.14, 0.075. The threshold is
+  `adjt * sb^2 / sqrt(var_y - sb^2)` (`variance_stabilizing_xform`),
+  so unmodeled noise raises var_y, the "signal" estimate, and lowers the
+  threshold: 2.33 at scale 0, which is 0.74 of the real noise sigma (46%
+  of coefficients pass), against 1.6-1.8 sigma at scales 1-4. Scale 0 is
+  the outlier.
+- **Why scale 0 is so far off:** before the matrix the three channels
+  have nearly the same noise (0.0082 per pixel, against the profile's
+  0.0029-0.0034, the profiling-convention gap of sessions 2-3) and are
+  almost fully correlated at the finest scale: U0 and V0 carry 0.18 and
+  0.15 there. Demosaic puts the fine noise into luma, common to R, G and
+  B. The Y0 row's normalization assumes independent channels: weights
+  w_c = 1/(sqrt(3) wb_c) give sigma sqrt(sum w^2) = 0.70 per unit, but
+  correlated channels give sum w = 1.13, 1.6x more. With the measured
+  per-channel 2.7 that is 3.06, matching the 3.03-3.14 measured. This is
+  the covariance point left out of #23353 and the low-priority profiling
+  TODO, now with a visible consequence.
+- **Strength 4 removes them** because strength divides the transformed
+  signal: var_y / 16 falls below sb^2, the signal estimate hits its
+  floor and every band is wiped, hence plastic.
+
+Test of the explanation, in GUI terms: raise only the Y0 curve's
+finest point (the threshold scales with its square; `luma_fine`
+variants), capture sharpening off. Specks as before (wall, grass, rock),
+texture as bird and rock 1-3 px band:
+
+| variant | wall > 20% | wall > 40% | grass > 40% | rock > 40% | bird mid | rock mid |
+|---|---|---|---|---|---|---|
+| defaults | 1946/2267 | 144/306 | 111/332 | 9/27 | 0.0284 | 0.0262 |
+| finest point 0.65 | 689/1042 | 53/118 | 43/132 | 3/12 | 0.0271 | 0.0243 |
+| finest point 0.78 | 217/483 | 13/35 | 19/45 | 0/5 | 0.0263 | 0.0231 |
+| finest point 0.9 | 67/172 | 4/6 | 5/14 | 0/3 | 0.0259 | 0.0226 |
+| finest 0.78, preserve shadows 0.5 | 157/73 | 12/1 | 11/1 | 2/1 | 0.0248 | 0.0236 |
+| finest 0.9, preserve shadows 0.5 | 45/5 | 3/0 | 3/0 | 1/0 | 0.0246 | 0.0231 |
+| strength 4 | 0/0 | 0/0 | 0/0 | 0/0 | 0.0066 | 0.0030 |
+| capture sharpening 0.33, finest 0.78 | 5344/4540 | 2438/1543 | 2176/1697 | 552/433 | 0.0378 | 0.0394 |
+
+Raising the finest point to 0.9 and "preserve shadows" to 0.5 removes
+99% of the specks at a 12-13% loss in 1-3 px texture, where strength 4
+loses 77-89%. The finest point removes the bright and most dark ones;
+"preserve shadows" removes the dark excess the transform's tail adds.
+With capture sharpening at 0.33, nothing in denoise helps enough.
+Montage: `C:\temp\denoise\compare\specks2\fine_2x.jpg`.
+
+In the module, a fix would estimate the finest band's noise from the
+data (as the measured-noise mode did, sessions 6-7), or account for the
+channel correlation in the Y0 normalization. Not designed yet.
+
+## Session 25: the finest band on other cameras, and the demosaicer
+
+`specks_breadth.py` (instrumented scratch build, with a centered-crop
+option added: `instrumentation_center.patch`; results
+`C:\temp\denoise\compare\specks_breadth\breadth.txt`): each raw at
+darktable's defaults (RCD, capture sharpening off) plus denoise
+(profiled) at the module's defaults with the fix, a centered 1536x1024
+crop of the Y0U0V0 detail bands dumped, robust sigma per 64 px block,
+"flat" = the quarter of blocks with the lowest scale-1 luma sigma.
+
+- On crops without flat areas the flat-block estimate measures texture:
+  every scale comes out 3-4x the model (G9 ISO 200 and 800, E-PL1,
+  X-T10, K-7, M3, X70, R50, the ISO 25600 G9 file). Those rows say
+  nothing about the noise and are left out below.
+- Where the coarser scales are within about 2x of the model (seven
+  cameras, ISO 1600-20000), the finest band is consistently further off
+  than scale 1, by 1.31-1.37x: S1RM2 1.57 / 1.18, ILCE-7C 2.34 / 1.71,
+  D7200 2.32 / 1.77, S5 2.74 / 2.02, D5600 2.84 / 2.10, G9 ISO 6400
+  2.28 / 1.68, G9 ISO 20000 2.05 / 1.50. The threshold lands at 0.9-1.7
+  sigma at scale 0 (12-35% of the coefficients pass) against 1.8-4.6
+  at scale 1 (under 8%). So the finest band is under-thresholded on
+  every camera checked, moderately.
+- **The demosaicer moves it.** P1378616 with the user's demosaic entry
+  (LMMSE, color smoothing five times): scale 0 at 3.02x the model,
+  threshold 0.77 sigma, 44% pass. LMMSE without color smoothing: 3.04x.
+  RCD with color smoothing: 1.82x; RCD without: 1.98x. LMMSE leaves
+  1.5x more finest-band luma noise; color smoothing only empties U0/V0
+  (0.05 of Y0 against 0.3). The module's noise model comes from the
+  profile and cannot know which demosaicer ran. The user manual
+  recommends LMMSE for high ISO and noisy images.
+- Specks with RCD in the user's history (`specks2.py` variant
+  `luma_nocs_rcd`, capture sharpening off; wall, bright/dark): 330/284
+  beyond 20% and 18/16 beyond 40%, against 1946/2267 and 144/306 with
+  their LMMSE; with RCD and the finest luma point at 0.78, 11/14 and
+  0/3. Bird 1-3 px texture 0.0257 against 0.0284 with LMMSE (some of
+  LMMSE's extra is noise). Montage `compare\specks2\rcd_2x.jpg`: the RCD
+  wall is visibly cleaner, RCD plus the finest point nearly clean; on
+  the rock, 2-3 px dots remain in every variant.
+
+So most of session 24's specks came from three settings stacked: capture
+sharpening at 0.33, LMMSE and the module's general under-thresholding
+of the finest band. The last one is a real, camera-independent flaw but
+moderate with darktable's default demosaicer; with LMMSE the finest
+band carries 1.5x more noise and the specks multiply 7-13x.
+
 ## Round 1 TODOs
 
 1. **Done (session 4): what produces the dark specks.** The concave
